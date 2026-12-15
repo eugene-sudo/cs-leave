@@ -200,6 +200,14 @@
   .type-opt small { display:block; color:var(--muted); font-size:12px; margin-top:2px; }
   .type-opt.cur { border-color:#111827; background:#fff; }
   .type-opt.cur::after { content:'目前'; margin-left:auto; font-size:12px; color:var(--muted); }
+  .type-opt.pick, .slot-opt.pick { border-color:var(--accent) !important; box-shadow:0 0 0 1px var(--accent) inset; background:#fff; }
+  .type-opt.pick::after { content:'✓'; margin-left:auto; font-weight:800; color:var(--accent); }
+  .type-opt.cur.pick::after { content:'目前 ✓'; }
+  .opt-label { margin-top:14px; font-size:13px; font-weight:700; color:var(--muted); }
+  .slot-opts { display:flex; gap:8px; margin-top:6px; }
+  .slot-opt { flex:1; padding:10px 4px; border-radius:12px; background:#f9fafb; border:1px solid var(--line); color:var(--text); font-weight:700; line-height:1.2; }
+  .slot-opt small { display:block; font-weight:400; font-size:11px; color:var(--muted); margin-top:3px; }
+  .slot-opt:disabled { opacity:.45; }
 
   /* 本月輪值：深藍＋金色的金融風格 */
   #rotCard { display:none; padding:12px 14px 10px; color:#e8edf4; border:1px solid #1d3a5c;
@@ -895,10 +903,16 @@ html.theme-p3 .mon-head { background:linear-gradient(180deg,rgba(255,255,255,.7)
 <!-- 改假別 -->
 <div class="mask" id="typeMask" onclick="if(event.target===this)closeMask('typeMask')">
   <div class="sheet">
-    <b style="font-size:17px">改假別</b>
+    <b style="font-size:17px" id="typeTitle">修改</b>
     <div class="muted" style="margin-top:4px" id="typeInfo"></div>
-    <div class="type-opts" id="typeOpts"></div>
-    <div class="actions"><button onclick="closeMask('typeMask')">取消</button></div>
+    <div id="slotBox">
+      <div class="opt-label">時段</div>
+      <div class="slot-opts" id="slotOpts"></div>
+    </div>
+    <div class="opt-label">假別</div>
+    <div class="type-opts" id="typeOpts" style="margin-top:6px"></div>
+    <div class="err" id="typeErr"></div>
+    <div class="actions"><button onclick="closeMask('typeMask')">取消</button><button class="primary" id="typeSave" onclick="saveChange(this)">儲存</button></div>
   </div>
 </div>
 
@@ -1414,7 +1428,7 @@ function openDay(ds){
         <div class="who" style="display:flex;gap:6px;align-items:center;font-weight:600">${esc(r.name)}<span class="tag ${typeCls(r.type)}">${esc(r.type)}</span></div>
         <div class="muted">${esc(r.slot)}${r.reason?'・'+esc(r.reason):''}</div>
       </div>
-      ${canCancel?`<div class="dt-btns"><button class="mini" onclick="openType('day',${i})">改假別</button><button class="danger" onclick="cancelDayRow(${i},this)">取消</button></div>`:askBtn}
+      ${canCancel?`<div class="dt-btns"><button class="mini" onclick="openType('day',${i})">修改</button><button class="danger" onclick="cancelDayRow(${i},this)">取消</button></div>`:askBtn}
     </div>`;
   }).join('');
   $('dBody').innerHTML = body;
@@ -1725,26 +1739,67 @@ const TYPE_DESC = {
 let TYPE_TARGET = null;
 function openType(from, i){
   const r = from==='day' ? openDay._rows[i] : renderUpcoming._groups[i];
-  const range = from==='day' ? `${shortDate(DAY)} ${r.slot}`
+  const oneDay = from==='day';
+  const range = oneDay ? `${shortDate(DAY)} ${r.slot}`
               : (r.start===r.end ? `${shortDate(r.start)} ${r.slot}` : `${shortDate(r.start)} – ${shortDate(r.end)}（${r.days} 天）`);
-  TYPE_TARGET = { ids:r.ids, type:r.type, name:r.name };
+  TYPE_TARGET = { ids:r.ids, type:r.type, slot:r.slot, name:r.name, oneDay, pickType:r.type, pickSlot:r.slot };
+  $('typeTitle').textContent = oneDay ? '修改' : '改假別';
   $('typeInfo').textContent = (ADMIN ? r.name+'・' : '') + range;
-  $('typeOpts').innerHTML = INIT.types.map(t=>{
-    const sw = t===PENCIL ? 'pencil' : '';
-    const st = isAlt(t) ? 'background:#fff' : t===PENCIL ? '' : 'background:var(--muted)';
-    return `<button class="type-opt ${t===r.type?'cur':''}" onclick="doChangeType('${esc(t)}',this)">
-      <span class="sw ${sw}" style="${st}"></span><span><b>${esc(t)}</b><small>${esc(TYPE_DESC[t]||'')}</small></span></button>`;
-  }).join('');
+  $('typeErr').style.display = 'none';
+  const sv = $('typeSave'); busyBtn(sv, false); sv.parentNode.querySelectorAll('button').forEach(b=>{ b.disabled = false; });   // 上次儲存的「儲存中…」還原
+  $('slotBox').style.display = oneDay ? '' : 'none';      // 時段只能一天一天改
+  renderChange();
   closeMask('dayMask'); openMask('typeMask');
 }
-function doChangeType(t, btn){
-  if (t===TYPE_TARGET.type) return closeMask('typeMask');
-  if (TYPE_TARGET.type===PENCIL && REQS.some(q=>q.status==='待回覆' && q.owner===TYPE_TARGET.name) &&
-      !confirm('有人正在申請你這張鉛筆假，改成其他假別後，對方的申請會自動失效。確定要改嗎？')) return;
-  busyBtn(btn, true, '修改中…');
-  api('changeLeaveType', TYPE_TARGET.ids, t).then(()=>{
-    toast(`已改成${t}`); closeMask('typeMask'); invalidate(); refresh();
-  }).catch(e=>{ busyBtn(btn, false); toast(e.message); });
+/** 這一天其他人佔了哪些時段（不算自己這筆） */
+function slotTakenBy(){
+  const t = TYPE_TARGET, others = leavesOn(DAY).filter(l=>t.ids.indexOf(l.id)<0);
+  const by = {};
+  ['上午','下午'].forEach(s=>{
+    const o = others.filter(l=>slotsOf(l.slot).indexOf(s)>=0);
+    if (o.length >= INIT.slotLimit || o.some(l=>l.name===t.name)) by[s] = o.map(l=>l.name).join('、');
+  });
+  return by;
+}
+function renderChange(){
+  const t = TYPE_TARGET;
+  if (t.oneDay) {
+    const by = slotTakenBy();
+    $('slotOpts').innerHTML = ['全天','上午','下午'].map(s=>{
+      const block = slotsOf(s).filter(x=>by[x]);
+      const note = s===t.slot ? '目前' : block.length ? `${block.join('、')}有 ${by[block[0]]}` : '';
+      return `<button class="slot-opt ${s===t.pickSlot?'pick':''}" ${block.length?'disabled':''} onclick="TYPE_TARGET.pickSlot='${s}';renderChange()">${s}${note?`<small>${esc(note)}</small>`:''}</button>`;
+    }).join('');
+  }
+  $('typeOpts').innerHTML = INIT.types.map(x=>{
+    const sw = x===PENCIL ? 'pencil' : '';
+    const st = isAlt(x) ? 'background:#fff' : x===PENCIL ? '' : 'background:var(--muted)';
+    return `<button class="type-opt ${x===t.type?'cur':''} ${x===t.pickType?'pick':''}" onclick="TYPE_TARGET.pickType='${esc(x)}';renderChange()">
+      <span class="sw ${sw}" style="${st}"></span><span><b>${esc(x)}</b><small>${esc(TYPE_DESC[x]||'')}</small></span></button>`;
+  }).join('');
+  const changed = t.pickType!==t.type || t.pickSlot!==t.slot;
+  $('typeSave').disabled = !changed;
+}
+function saveChange(btn){
+  const t = TYPE_TARGET;
+  const slotChanged = t.pickSlot!==t.slot, typeChanged = t.pickType!==t.type;
+  if (!slotChanged && !typeChanged) return closeMask('typeMask');
+  if (t.type===PENCIL && REQS.some(q=>q.status==='待回覆' && q.owner===t.name && (!t.oneDay || q.date===DAY)) &&
+      !confirm('有人正在申請你這張鉛筆假，修改後對方的申請可能會失效。確定要改嗎？')) return;
+  busyBtn(btn, true, '儲存中…');
+  const done = ()=>{
+    toast('已改成' + [slotChanged ? t.pickSlot : '', typeChanged ? t.pickType : ''].filter(Boolean).join('・'));
+    closeMask('typeMask'); invalidate(); refresh();
+  };
+  const fail = e=>{ busyBtn(btn, false); $('typeErr').textContent = e.message; $('typeErr').style.display = 'block'; };
+  const p = t.oneDay ? { type:t.pickType, slot:t.pickSlot } : null;
+  (p ? api('changeLeave', t.ids, p) : api('changeLeaveType', t.ids, t.pickType)).then(done).catch(e=>{
+    if (p && String(e.message).indexOf('未知的功能')>=0) {
+      if (slotChanged) return fail(new Error('後端還沒更新，暫時只能改假別（請管理員部署新版 Apps Script）'));
+      return api('changeLeaveType', t.ids, t.pickType).then(done).catch(fail);
+    }
+    fail(e);
+  });
 }
 
 /* ---------- 鉛筆假：申請讓出 / 回覆 ---------- */
